@@ -580,15 +580,19 @@
 ;; @desc Check if policy is eligible for payout
 ;; @param policy-id: Policy ID to check
 (define-read-only (is-policy-eligible-for-payout (policy-id uint))
-  (if (validate-policy-id policy-id)
-    (match (map-get? policies policy-id)
-      policy (and 
-        (is-eq (get status policy) STATUS_DELAYED)
-        (is-some (get delay-minutes policy))
+  (let (
+    (is-valid-id (validate-policy-id policy-id))
+  )
+    (if is-valid-id
+      (match (map-get? policies policy-id)
+        policy (and 
+          (is-eq (get status policy) STATUS_DELAYED)
+          (is-some (get delay-minutes policy))
+        )
+        false
       )
       false
     )
-    false
   )
 )
 
