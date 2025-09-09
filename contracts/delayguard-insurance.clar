@@ -20,6 +20,7 @@
 (define-constant ERR_POLICY_CANCELLED (err u114))
 (define-constant ERR_CLAIM_WINDOW_CLOSED (err u115))
 (define-constant ERR_INVALID_INPUT (err u116))
+(define-constant ERR_INVALID_RECIPIENT (err u117))
 
 ;; Premium and payout amounts (in microSTX)
 (define-constant PREMIUM_AMOUNT u5000000) ;; 5 STX
@@ -87,63 +88,62 @@
   total-payouts: uint
 })
 
-;; --- Private Helper Functions ---
-
-;; @desc Validate flight ID format with comprehensive checks
-;; @param flight-id: Flight ID to validate
-(define-private (validate-flight-id (flight-id (string-ascii 20)))
-  (let ((flight-id-len (len flight-id)))
-    (and 
-      (>= flight-id-len MIN_FLIGHT_ID_LENGTH) ;; Minimum length
-      (<= flight-id-len MAX_FLIGHT_ID_LENGTH) ;; Maximum length
-      (> flight-id-len u0) ;; Not empty
-      ;; Additional validation can be added here
-    )
-  )
-)
-
-;; @desc Validate delay minutes input
-;; @param delay-minutes: Delay minutes to validate
-(define-private (validate-delay-minutes (delay-minutes uint))
-  (and 
-    (>= delay-minutes MIN_DELAY_MINUTES)
-    (<= delay-minutes MAX_DELAY_MINUTES)
-    (> delay-minutes u0)
-  )
-)
+;; --- Validation Functions ---
 
 ;; @desc Validate policy ID
 ;; @param policy-id: Policy ID to validate
-(define-private (validate-policy-id (policy-id uint))
+(define-read-only (validate-policy-id (policy-id uint))
+  (and (> policy-id u0) (<= policy-id (var-get last-policy-id)))
+)
+
+;; @desc Validate flight ID format and length
+;; @param flight-id: Flight ID to validate
+(define-read-only (validate-flight-id (flight-id (string-ascii 20)))
+  (let ((id-length (len flight-id)))
+    (and 
+      (>= id-length MIN_FLIGHT_ID_LENGTH)
+      (<= id-length MAX_FLIGHT_ID_LENGTH)
+      (> id-length u0)
+    )
+  )
+)
+
+;; @desc Validate delay minutes
+;; @param delay-minutes: Delay minutes to validate
+(define-read-only (validate-delay-minutes (delay-minutes uint))
   (and 
-    (> policy-id u0)
-    (<= policy-id (var-get last-policy-id))
+    (>= delay-minutes MIN_DELAY_MINUTES)
+    (<= delay-minutes MAX_DELAY_MINUTES)
   )
 )
 
-;; @desc Safe list append with validation
-;; @param existing-list: Current list
-;; @param new-item: Item to append
-;; @param max-len: Maximum allowed length
-(define-private (safe-list-append (existing-list (list 100 uint)) (new-item uint) (max-len uint))
-  (let ((current-len (len existing-list)))
-    (if (< current-len max-len)
-      (some (unwrap-panic (as-max-len? (append existing-list new-item) u100)))
-      none
-    )
+;; Added validation function for recipient addresses
+;; @desc Validate recipient principal (not contract owner to prevent accidental self-transfers)
+;; @param recipient: Principal to validate
+(define-read-only (validate-recipient (recipient principal))
+  (and 
+    (not (is-eq recipient (as-contract tx-sender)))
+    (not (is-eq recipient CONTRACT_OWNER))
   )
 )
 
-;; @desc Safe passenger list append with validation
-;; @param existing-list: Current list
-;; @param new-item: Item to append
-(define-private (safe-passenger-list-append (existing-list (list 50 uint)) (new-item uint))
-  (let ((current-len (len existing-list)))
-    (if (< current-len u50)
-      (some (unwrap-panic (as-max-len? (append existing-list new-item) u50)))
-      none
-    )
+;; Added validation function for oracle principals
+;; @desc Validate oracle principal (must exist and be different from contract)
+;; @param oracle: Principal to validate
+(define-read-only (validate-oracle-principal (oracle principal))
+  (and 
+    (not (is-eq oracle (as-contract tx-sender)))
+    (is-some (map-get? authorized-oracles oracle))
   )
+)
+
+;; --- Private Helper Functions ---
+
+;; @desc Calculate refund amount based on policy terms
+;; @param premium: Original premium amount
+;; @param rate: Refund rate percentage
+(define-private (calculate-refund (premium uint) (rate uint))
+  (/ (* premium rate) u100)
 )
 
 ;; @desc Process a single delay report (used in bulk operations)
@@ -185,13 +185,6 @@
   )
 )
 
-;; @desc Calculate refund amount based on policy terms
-;; @param premium: Original premium amount
-;; @param rate: Refund rate percentage
-(define-private (calculate-refund (premium uint) (rate uint))
-  (/ (* premium rate) u100)
-)
-
 ;; --- Authorization Functions ---
 
 ;; @desc Add a new oracle (only contract owner can call this)
@@ -200,6 +193,8 @@
   (begin
     (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
     (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
+    (asserts! (not (is-eq oracle (as-contract tx-sender))) ERR_INVALID_INPUT)
+    (asserts! (not (is-eq oracle CONTRACT_OWNER)) ERR_INVALID_INPUT)
     (asserts! (is-none (map-get? authorized-oracles oracle)) ERR_ORACLE_ALREADY_EXISTS)
     
     (map-set authorized-oracles oracle {
@@ -222,15 +217,19 @@
 ;; @desc Remove an oracle (only contract owner can call this)
 ;; @param oracle: The principal to remove from oracle authorization
 (define-public (remove-oracle (oracle principal))
-  (let (
-    (oracle-info (unwrap! (map-get? authorized-oracles oracle) ERR_ORACLE_NOT_FOUND))
-  )
+  (begin
     (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
     (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
+    ;; Added validation for oracle principal before using it
+    (asserts! (validate-oracle-principal oracle) ERR_ORACLE_NOT_FOUND)
     
-    (map-set authorized-oracles oracle (merge oracle-info { active: false }))
-    (var-set oracle-count (- (var-get oracle-count) u1))
-    (ok true)
+    (let (
+      (oracle-info (unwrap! (map-get? authorized-oracles oracle) ERR_ORACLE_NOT_FOUND))
+    )
+      (map-set authorized-oracles oracle (merge oracle-info { active: false }))
+      (var-set oracle-count (- (var-get oracle-count) u1))
+      (ok true)
+    )
   )
 )
 
@@ -247,32 +246,31 @@
 ;; --- Core Functions ---
 
 ;; @desc A passenger purchases insurance for a flight
-;; @param raw-flight-id: The ID of the flight to insure (will be validated)
-(define-public (purchase-policy (raw-flight-id (string-ascii 20)))
+;; @param flight-id: The ID of the flight to insure
+(define-public (purchase-policy (flight-id (string-ascii 20)))
   (begin
     (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
-    (asserts! (validate-flight-id raw-flight-id) ERR_INVALID_FLIGHT_ID)
+    (asserts! (validate-flight-id flight-id) ERR_INVALID_FLIGHT_ID)
     
     (let (
       (policy-id (+ u1 (var-get last-policy-id)))
-      (existing-policies (default-to (list) (map-get? flight-policies raw-flight-id)))
+      (existing-policies (default-to (list) (map-get? flight-policies flight-id)))
       (passenger-policy-list (default-to (list) (map-get? passenger-policies tx-sender)))
       (current-flight-status (default-to 
         { total-policies: u0, delayed-policies: u0, paid-policies: u0, total-premium: u0, total-payouts: u0 }
-        (map-get? flight-status raw-flight-id)
+        (map-get? flight-status flight-id)
       ))
-      (new-flight-policies (safe-list-append existing-policies policy-id u100))
-      (new-passenger-policies (safe-passenger-list-append passenger-policy-list policy-id))
     )
-      (asserts! (is-some new-flight-policies) ERR_INSUFFICIENT_FUNDS)
-      (asserts! (is-some new-passenger-policies) ERR_INSUFFICIENT_FUNDS)
+      ;; Check list capacity
+      (asserts! (< (len existing-policies) u100) ERR_INSUFFICIENT_FUNDS)
+      (asserts! (< (len passenger-policy-list) u50) ERR_INSUFFICIENT_FUNDS)
       
       ;; Transfer premium from passenger to contract
       (try! (stx-transfer? PREMIUM_AMOUNT tx-sender (as-contract tx-sender)))
       
       ;; Create new policy
       (map-set policies policy-id {
-        flight-id: raw-flight-id,
+        flight-id: flight-id,
         passenger: tx-sender,
         status: STATUS_ACTIVE,
         delay-minutes: none,
@@ -288,12 +286,12 @@
         processed-by: none
       })
       
-      ;; Update tracking maps with validated lists
-      (map-set flight-policies raw-flight-id (unwrap-panic new-flight-policies))
-      (map-set passenger-policies tx-sender (unwrap-panic new-passenger-policies))
+      ;; Update tracking maps
+      (map-set flight-policies flight-id (unwrap-panic (as-max-len? (append existing-policies policy-id) u100)))
+      (map-set passenger-policies tx-sender (unwrap-panic (as-max-len? (append passenger-policy-list policy-id) u50)))
       
       ;; Update flight status
-      (map-set flight-status raw-flight-id (merge current-flight-status {
+      (map-set flight-status flight-id (merge current-flight-status {
         total-policies: (+ (get total-policies current-flight-status) u1),
         total-premium: (+ (get total-premium current-flight-status) PREMIUM_AMOUNT)
       }))
@@ -309,16 +307,16 @@
 )
 
 ;; @desc Oracle reports that a flight has been delayed
-;; @param raw-policy-id: The ID of the policy to update
+;; @param policy-id: The ID of the policy to update
 ;; @param delay-minutes: Number of minutes the flight was delayed
-(define-public (report-delay (raw-policy-id uint) (delay-minutes uint))
+(define-public (report-delay (policy-id uint) (delay-minutes uint))
   (begin
     (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
-    (asserts! (validate-policy-id raw-policy-id) ERR_INVALID_INPUT)
+    (asserts! (validate-policy-id policy-id) ERR_INVALID_INPUT)
     (asserts! (validate-delay-minutes delay-minutes) ERR_INVALID_DELAY_TIME)
     
     (let (
-      (policy (unwrap! (map-get? policies raw-policy-id) ERR_POLICY_NOT_FOUND))
+      (policy (unwrap! (map-get? policies policy-id) ERR_POLICY_NOT_FOUND))
       (oracle-info (unwrap! (map-get? authorized-oracles tx-sender) ERR_NOT_ORACLE))
       (oracle-stats (default-to 
         { total-reports: u0, successful-reports: u0, last-report-policy: none }
@@ -330,7 +328,7 @@
       (asserts! (is-eq (get status policy) STATUS_ACTIVE) ERR_POLICY_NOT_ACTIVE)
       
       ;; Update policy with delay information
-      (map-set policies raw-policy-id (merge policy { 
+      (map-set policies policy-id (merge policy { 
         status: STATUS_DELAYED,
         delay-minutes: (some delay-minutes),
         oracle-reporter: (some tx-sender)
@@ -344,7 +342,7 @@
       (map-set oracle-reports tx-sender (merge oracle-stats {
         total-reports: (+ (get total-reports oracle-stats) u1),
         successful-reports: (+ (get successful-reports oracle-stats) u1),
-        last-report-policy: (some raw-policy-id)
+        last-report-policy: (some policy-id)
       }))
       
       ;; Update flight status
@@ -358,15 +356,15 @@
 )
 
 ;; @desc A passenger claims their payout for a delayed flight
-;; @param raw-policy-id: The ID of the policy to claim
-(define-public (claim-payout (raw-policy-id uint))
+;; @param policy-id: The ID of the policy to claim
+(define-public (claim-payout (policy-id uint))
   (begin
     (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
-    (asserts! (validate-policy-id raw-policy-id) ERR_INVALID_INPUT)
+    (asserts! (validate-policy-id policy-id) ERR_INVALID_INPUT)
     
     (let (
-      (policy (unwrap! (map-get? policies raw-policy-id) ERR_POLICY_NOT_FOUND))
-      (claim-record (unwrap! (map-get? policy-claims raw-policy-id) ERR_POLICY_NOT_FOUND))
+      (policy (unwrap! (map-get? policies policy-id) ERR_POLICY_NOT_FOUND))
+      (claim-record (unwrap! (map-get? policy-claims policy-id) ERR_POLICY_NOT_FOUND))
       (payout-amount (get payout-amount policy))
       (current-flight-status (unwrap! (map-get? flight-status (get flight-id policy)) ERR_POLICY_NOT_FOUND))
     )
@@ -381,8 +379,8 @@
       (try! (as-contract (stx-transfer? payout-amount tx-sender (get passenger policy))))
       
       ;; Update policy and claim records
-      (map-set policies raw-policy-id (merge policy { status: STATUS_PAID }))
-      (map-set policy-claims raw-policy-id (merge claim-record { 
+      (map-set policies policy-id (merge policy { status: STATUS_PAID }))
+      (map-set policy-claims policy-id (merge claim-record { 
         claimed: true,
         claim-amount: payout-amount,
         processed-by: (some tx-sender)
@@ -404,14 +402,14 @@
 )
 
 ;; @desc Cancel a policy before any delay is reported (partial refund)
-;; @param raw-policy-id: The ID of the policy to cancel
-(define-public (cancel-policy (raw-policy-id uint))
+;; @param policy-id: The ID of the policy to cancel
+(define-public (cancel-policy (policy-id uint))
   (begin
     (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
-    (asserts! (validate-policy-id raw-policy-id) ERR_INVALID_INPUT)
+    (asserts! (validate-policy-id policy-id) ERR_INVALID_INPUT)
     
     (let (
-      (policy (unwrap! (map-get? policies raw-policy-id) ERR_POLICY_NOT_FOUND))
+      (policy (unwrap! (map-get? policies policy-id) ERR_POLICY_NOT_FOUND))
       (refund-amount (calculate-refund PREMIUM_AMOUNT PARTIAL_REFUND_RATE))
       (current-flight-status (unwrap! (map-get? flight-status (get flight-id policy)) ERR_POLICY_NOT_FOUND))
     )
@@ -422,7 +420,7 @@
       (try! (as-contract (stx-transfer? refund-amount tx-sender (get passenger policy))))
       
       ;; Update policy status
-      (map-set policies raw-policy-id (merge policy { status: STATUS_CANCELLED }))
+      (map-set policies policy-id (merge policy { status: STATUS_CANCELLED }))
       
       ;; Update flight status
       (map-set flight-status (get flight-id policy) (merge current-flight-status {
@@ -444,10 +442,13 @@
 (define-public (bulk-report-delays (policy-ids (list 20 uint)) (delay-minutes uint))
   (let (
     (oracle-info (unwrap! (map-get? authorized-oracles tx-sender) ERR_NOT_ORACLE))
+    (list-len (len policy-ids))
   )
     (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
     (asserts! (validate-delay-minutes delay-minutes) ERR_INVALID_DELAY_TIME)
     (asserts! (get active oracle-info) ERR_NOT_ORACLE)
+    (asserts! (> list-len u0) ERR_INVALID_INPUT)
+    (asserts! (<= list-len u20) ERR_INVALID_INPUT)
     
     (ok (map process-single-delay policy-ids))
   )
@@ -456,9 +457,11 @@
 ;; @desc Expire policies that are no longer valid (admin function)
 ;; @param policy-ids: List of policy IDs to expire
 (define-public (expire-policies (policy-ids (list 50 uint)))
-  (begin
+  (let ((list-len (len policy-ids)))
     (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
     (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
+    (asserts! (> list-len u0) ERR_INVALID_INPUT)
+    (asserts! (<= list-len u50) ERR_INVALID_INPUT)
     
     (ok (map expire-single-policy policy-ids))
   )
@@ -470,17 +473,22 @@
 ;; @param amount: Amount to withdraw
 ;; @param recipient: Where to send the funds
 (define-public (withdraw-funds (amount uint) (recipient principal))
-  (let (
-    (contract-balance (stx-get-balance (as-contract tx-sender)))
-    (reserve-amount (var-get contract-reserve))
-  )
+  (begin
     (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
     (asserts! (not (var-get contract-paused)) ERR_CONTRACT_PAUSED)
     (asserts! (> amount u0) ERR_INVALID_INPUT)
-    (asserts! (<= amount (- contract-balance reserve-amount)) ERR_INSUFFICIENT_FUNDS)
+    ;; Added validation for recipient before using it
+    (asserts! (validate-recipient recipient) ERR_INVALID_RECIPIENT)
     
-    (try! (as-contract (stx-transfer? amount tx-sender recipient)))
-    (ok amount)
+    (let (
+      (contract-balance (stx-get-balance (as-contract tx-sender)))
+      (reserve-amount (var-get contract-reserve))
+    )
+      (asserts! (<= amount (- contract-balance reserve-amount)) ERR_INSUFFICIENT_FUNDS)
+      
+      (try! (as-contract (stx-transfer? amount tx-sender recipient)))
+      (ok amount)
+    )
   )
 )
 
@@ -492,6 +500,8 @@
     (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
     (asserts! (var-get contract-paused) ERR_POLICY_NOT_ACTIVE)
     (asserts! (> amount u0) ERR_INVALID_INPUT)
+    ;; Added validation for recipient before using it
+    (asserts! (validate-recipient recipient) ERR_INVALID_RECIPIENT)
     
     (try! (as-contract (stx-transfer? amount tx-sender recipient)))
     (ok amount)
@@ -501,37 +511,37 @@
 ;; --- Read-Only Functions ---
 
 ;; @desc Get detailed policy information
-;; @param raw-policy-id: The policy ID to query
-(define-read-only (get-policy-details (raw-policy-id uint))
-  (if (validate-policy-id raw-policy-id)
-    (ok (map-get? policies raw-policy-id))
+;; @param policy-id: The policy ID to query
+(define-read-only (get-policy-details (policy-id uint))
+  (if (validate-policy-id policy-id)
+    (ok (map-get? policies policy-id))
     (ok none)
   )
 )
 
 ;; @desc Get claim information for a policy
-;; @param raw-policy-id: The policy ID to query
-(define-read-only (get-claim-details (raw-policy-id uint))
-  (if (validate-policy-id raw-policy-id)
-    (ok (map-get? policy-claims raw-policy-id))
+;; @param policy-id: The policy ID to query
+(define-read-only (get-claim-details (policy-id uint))
+  (if (validate-policy-id policy-id)
+    (ok (map-get? policy-claims policy-id))
     (ok none)
   )
 )
 
 ;; @desc Get all policies for a specific flight
-;; @param raw-flight-id: The flight ID to query
-(define-read-only (get-flight-policies (raw-flight-id (string-ascii 20)))
-  (if (validate-flight-id raw-flight-id)
-    (ok (map-get? flight-policies raw-flight-id))
+;; @param flight-id: The flight ID to query
+(define-read-only (get-flight-policies (flight-id (string-ascii 20)))
+  (if (validate-flight-id flight-id)
+    (ok (map-get? flight-policies flight-id))
     (ok none)
   )
 )
 
 ;; @desc Get flight status and statistics
-;; @param raw-flight-id: The flight ID to query
-(define-read-only (get-flight-status (raw-flight-id (string-ascii 20)))
-  (if (validate-flight-id raw-flight-id)
-    (ok (map-get? flight-status raw-flight-id))
+;; @param flight-id: The flight ID to query
+(define-read-only (get-flight-status (flight-id (string-ascii 20)))
+  (if (validate-flight-id flight-id)
+    (ok (map-get? flight-status flight-id))
     (ok none)
   )
 )
@@ -590,10 +600,10 @@
 )
 
 ;; @desc Check if policy is eligible for payout
-;; @param raw-policy-id: Policy ID to check
-(define-read-only (is-policy-eligible-for-payout (raw-policy-id uint))
-  (if (validate-policy-id raw-policy-id)
-    (match (map-get? policies raw-policy-id)
+;; @param policy-id: Policy ID to check
+(define-read-only (is-policy-eligible-for-payout (policy-id uint))
+  (if (validate-policy-id policy-id)
+    (match (map-get? policies policy-id)
       policy (ok (and 
         (is-eq (get status policy) STATUS_DELAYED)
         (is-some (get delay-minutes policy))
@@ -610,8 +620,8 @@
   (ok status) ;; Simplified implementation - would need iteration in full version
 )
 
-;; --- Initialization ---
-;; The contract owner is automatically set as the first oracle
+;; --- Contract Initialization ---
+;; Initialize contract owner as the first oracle
 (map-set authorized-oracles CONTRACT_OWNER {
   active: true,
   reports-count: u0,
